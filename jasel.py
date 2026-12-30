@@ -10,7 +10,11 @@ import traceback
 from urllib.parse import unquote
 
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-creds = ServiceAccountCredentials.from_json_keyfile_name("/etc/secrets/your_key.json", scope)
+KEY_FILE = "/etc/secrets/your_key.json"  # так ключ лежит на Render
+if not os.path.exists(KEY_FILE):
+    # Локальный запуск: ключ лежит рядом с jasel.py (файл указан в .gitignore)
+    KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "your_key.json")
+creds = ServiceAccountCredentials.from_json_keyfile_name(KEY_FILE, scope)
 client = gspread.authorize(creds)
 
 SPREADSHEET_KEY = "1qZfhq1E9CzxWv1tUUDDr4dVDfu4cZ53pEA2lESkVW1E"
