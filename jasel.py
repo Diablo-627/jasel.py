@@ -50,8 +50,9 @@ def load_items():
     items = []
     for number, row in enumerate(sheet.get_all_values()[1:], start=2):
         cells = [str(cell).strip() for cell in row] + [""] * (11 - len(row))
-        url = cells[5]
-        if not url.startswith(("http://", "https://")) or not any(cells[1:5]):
+        # В ячейке рядом со ссылкой бывает посторонний текст, берём только саму ссылку.
+        link = re.search(r"https?://\S+", cells[5])
+        if not link or not any(cells[1:5]):
             continue
         done = cells[9].lower() == "true"
         priority = cells[10].lower() == "true"
@@ -59,9 +60,10 @@ def load_items():
             "id": number,
             "coordinator": cells[1],
             "address": cells[2],
-            "trash": cells[3],
-            "details": cells[4],
-            "url": url,
+            "people": cells[3],
+            "bags": cells[4],
+            "trash": cells[8],
+            "url": link.group(),
             "photo": cells[7],
             "color": "green" if done else ("orange" if priority else "red"),
         })
@@ -149,7 +151,10 @@ html_template = """
 <head>
     <title>Карта точек вывоза — Жасыл Ел</title>
     <meta charset="utf-8" />
-    <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyBQok61N3EKdXRtH1PJm3Ol-VznF8-PgNo"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+          integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+            integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
     <style>
         #map { height: 600px; width: 100%; }
         #controls { text-align:center; margin-top:10px; }
@@ -162,7 +167,6 @@ html_template = """
     </style>
     <script>
         let allMarkers = [];
-        let infoWindow = null;
         let priorityMode = false;
         let routeSelectMode = false;
         let priorityPoints = new Set();
@@ -172,12 +176,11 @@ html_template = """
         let shownIds = new Set();
 
         function initMap() {
-            map = new google.maps.Map(document.getElementById('map'), {
-                zoom: 13,
-                center: {lat: 50.05, lng: 72.95}
-            });
-
-            infoWindow = new google.maps.InfoWindow();
+            map = L.map('map').setView([50.05, 72.95], 13);
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19,
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+            }).addTo(map);
             showState({{ state | tojson }});
         }
 
@@ -215,17 +218,14 @@ html_template = """
             if(shownIds.has(pt.id)) return;
             shownIds.add(pt.id);
 
-            let marker = new google.maps.Marker({
-                position: {lat: pt.lat, lng: pt.lng},
-                map: map
-            });
+            let marker = L.circleMarker([pt.lat, pt.lng]);
             marker.baseColor = pt.color;
             marker.priority = false;
             marker.routeSelected = false;
             marker.index = allMarkers.length;
             refreshMarker(marker);
 
-            marker.addListener('click', function() {
+            marker.on('click', function() {
                 if(priorityMode) {
                     togglePriority(marker);
                     return;
@@ -234,9 +234,7 @@ html_template = """
                     toggleRouteSelection(marker);
                     return;
                 }
-                infoWindow.close();
-                infoWindow.setContent(buildInfo(pt));
-                infoWindow.open(map, marker);
+                L.popup().setLatLng(marker.getLatLng()).setContent(buildInfo(pt)).openOn(map);
             });
 
             allMarkers.push(marker);
@@ -261,7 +259,8 @@ html_template = """
             addLine("👤 Координатор: " + pt.coordinator);
             addLine("📍 Адрес: " + pt.address);
             addLine("🧹 Мусор: " + pt.trash);
-            addLine("📦 Детали: " + pt.details);
+            addLine("📦 Мешков: " + pt.bags);
+            addLine("👥 Бойцов: " + pt.people);
             addLine("🔗 ", link(pt.url, "2ГИС"));
             if(pt.photo) {
                 let isLink = /^https?:\\/\\//i.test(pt.photo);
@@ -274,16 +273,21 @@ html_template = """
         // крупная оранжевая при назначенном приоритете, иначе цвет из таблицы.
         function refreshMarker(marker) {
             let marked = marker.priority || marker.routeSelected;
-            marker.setIcon({
-                path: google.maps.SymbolPath.CIRCLE,
-                scale: marker.priority ? 10 : 8,
+            marker.setStyle({
+                radius: marker.priority ? 10 : 8,
                 fillColor: marker.routeSelected ? 'blue' : (marker.priority ? 'orange' : marker.baseColor),
                 fillOpacity: 1,
-                strokeWeight: marked ? 2 : 1,
-                strokeColor: "#000"
+                weight: marked ? 2 : 1,
+                color: "#000"
             });
             let showGreen = document.getElementById('greenToggle').checked;
-            marker.setVisible(showGreen || marked || marker.baseColor !== 'green');
+            if(showGreen || marked || marker.baseColor !== 'green') {
+                marker.addTo(map);
+                // Вывезенные рисуем снизу, чтобы они не закрывали остальные метки
+                if(!marked && marker.baseColor === 'green') marker.bringToBack();
+            } else {
+                marker.remove();
+            }
         }
 
         function togglePriority(marker) {
@@ -312,7 +316,7 @@ html_template = """
                 routeSelectMode = false;
                 document.getElementById('priorityBtn').style.backgroundColor = '#ffa500';
                 document.getElementById('routeSelectBtn').style.backgroundColor = '';
-                infoWindow.close();
+                map.closePopup();
             } else {
                 document.getElementById('priorityBtn').style.backgroundColor = '';
             }
@@ -324,7 +328,7 @@ html_template = """
                 priorityMode = false;
                 document.getElementById('routeSelectBtn').style.backgroundColor = '#00f';
                 document.getElementById('priorityBtn').style.backgroundColor = '';
-                infoWindow.close();
+                map.closePopup();
             } else {
                 document.getElementById('routeSelectBtn').style.backgroundColor = '';
             }
@@ -336,33 +340,30 @@ html_template = """
                 return;
             }
             if(routePolyline) {
-                routePolyline.setMap(null);
+                routePolyline.remove();
             }
 
             let pathCoords = [];
             routePoints.forEach(idx => {
                 let m = allMarkers[idx];
-                pathCoords.push(m.getPosition());
+                pathCoords.push(m.getLatLng());
             });
 
-            routePolyline = new google.maps.Polyline({
-                path: pathCoords,
-                geodesic: true,
-                strokeColor: '#0000FF',
-                strokeOpacity: 0.8,
-                strokeWeight: 4
-            });
-            routePolyline.setMap(map);
+            routePolyline = L.polyline(pathCoords, {
+                color: '#0000FF',
+                opacity: 0.8,
+                weight: 4
+            }).addTo(map);
         }
 
         function resetMap() {
-            infoWindow.close();
+            map.closePopup();
             priorityMode = false;
             routeSelectMode = false;
             document.getElementById('priorityBtn').style.backgroundColor = '';
             document.getElementById('routeSelectBtn').style.backgroundColor = '';
             if(routePolyline) {
-                routePolyline.setMap(null);
+                routePolyline.remove();
                 routePolyline = null;
             }
             priorityPoints.clear();
