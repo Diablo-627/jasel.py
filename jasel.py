@@ -1,114 +1,148 @@
-from flask import Flask, render_template_string
+from flask import Flask, jsonify, render_template_string
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 import re
 import requests
 import os
-import hashlib
+import threading
 import time
+import traceback
+from urllib.parse import unquote
 
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-creds = ServiceAccountCredentials.from_json_keyfile_name("/etc/secrets/your_key.json", scope)
+KEY_FILE = "/etc/secrets/your_key.json"  # так ключ лежит на Render
+if not os.path.exists(KEY_FILE):
+    # Локальный запуск: ключ лежит рядом с jasel.py (файл указан в .gitignore)
+    KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "your_key.json")
+creds = ServiceAccountCredentials.from_json_keyfile_name(KEY_FILE, scope)
 client = gspread.authorize(creds)
 
 SPREADSHEET_KEY = "1qZfhq1E9CzxWv1tUUDDr4dVDfu4cZ53pEA2lESkVW1E"
 SHEET_NAME = "АДРЕСА2026"
 
-last_row_hashes = {}
-last_url_results = {}
+RESOLVE_BUDGET = 8       # сколько секунд один запрос /points может определять координаты
+RETRY_AFTER = 5 * 60     # через сколько секунд повторять ссылку, которая не сработала
+
+coords_cache = {}        # ссылка -> (lat, lng), только удачные результаты
+failed_until = {}        # ссылка -> время, раньше которого её не пробуем снова
+resolve_lock = threading.Lock()
 
 app = Flask(__name__)
+
+
+def extract_coords(url):
+    """Достаёт (lat, lng) из ссылки 2ГИС. В ссылках сначала идёт долгота, потом широта."""
+    path, _, query = unquote(url).partition("?")
+    # Координаты в пути указывают на сам объект, а m= это лишь центр экрана.
+    match = (re.search(r"/(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)", path)
+             or re.search(r"(?:^|&)m=(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)", query))
+    if not match:
+        return None
+    lng, lat = float(match.group(1)), float(match.group(2))
+    if lat > 90 or lng > 180:
+        return None
+    return lat, lng
+
+
+def load_items():
+    """Читает таблицу и возвращает строки, в которых есть ссылка и описание."""
+    sheet = client.open_by_key(SPREADSHEET_KEY).worksheet(SHEET_NAME)
+    items = []
+    for number, row in enumerate(sheet.get_all_values()[1:], start=2):
+        cells = [str(cell).strip() for cell in row] + [""] * (11 - len(row))
+        # В ячейке рядом со ссылкой бывает посторонний текст, берём только саму ссылку.
+        link = re.search(r"https?://\S+", cells[5])
+        if not link or not any(cells[1:5]):
+            continue
+        done = cells[9].lower() == "true"
+        priority = cells[10].lower() == "true"
+        items.append({
+            "id": number,
+            "coordinator": cells[1],
+            "address": cells[2],
+            "people": cells[3],
+            "bags": cells[4],
+            "trash": cells[8],
+            "url": link.group(),
+            "photo": cells[7],
+            "color": "green" if done else ("orange" if priority else "red"),
+        })
+    return items
+
+
+def find_coords(url):
+    """Координаты без обращения к сети: из самой ссылки или из кэша."""
+    return extract_coords(url) or coords_cache.get(url)
+
+
+def is_pending(url):
+    return find_coords(url) is None and failed_until.get(url, 0) <= time.time()
+
+
+def resolve_pending(items):
+    """Открывает короткие ссылки 2ГИС, пока не кончится отведённое время."""
+    if not resolve_lock.acquire(timeout=5):
+        return  # координаты уже определяет другой запрос
+    try:
+        deadline = time.time() + RESOLVE_BUDGET
+        for item in items:
+            url = item["url"]
+            if not is_pending(url):
+                continue
+            if time.time() >= deadline:
+                break
+            coords = None
+            try:
+                coords = extract_coords(requests.get(url, allow_redirects=True, timeout=3).url)
+                if coords is None:
+                    print(f"[!] Нет координат в ответе на {url}")
+            except requests.exceptions.RequestException as e:
+                print(f"[!] Ошибка при загрузке {url}: {e}")
+            if coords:
+                coords_cache[url] = coords
+            else:
+                failed_until[url] = time.time() + RETRY_AFTER
+            time.sleep(0.1)
+    finally:
+        resolve_lock.release()
+
+
+def build_state(items):
+    points = []
+    pending = failed = 0
+    for item in items:
+        coords = find_coords(item["url"])
+        if coords:
+            points.append({**item, "lat": coords[0], "lng": coords[1]})
+        elif is_pending(item["url"]):
+            pending += 1
+        else:
+            failed += 1
+    print(f"[INFO] Точек={len(points)}, в очереди={pending}, без координат={failed}")
+    return {"points": points, "pending": pending, "failed": failed}
+
 
 @app.route("/")
 def map_view():
     try:
-        sheet = client.open_by_key(SPREADSHEET_KEY).worksheet(SHEET_NAME)
-        rows = sheet.get_all_values()[1:]
-
-        points = []
-        processed = 0
-        skipped = 0
-        requests_count = 0
-        MAX_REQUESTS = 10
-
-        for row in rows:
-            try:
-                if len(row) < 6 or not isinstance(row[5], str) or not row[5].startswith("http"):
-                    skipped += 1
-                    continue
-
-                coordinator = row[1].strip() if len(row) > 1 else ""
-                address = row[2].strip() if len(row) > 2 else ""
-                trash_type = row[3].strip() if len(row) > 3 else ""
-                details = row[4].strip() if len(row) > 4 else ""
-                url = row[5].strip()
-                photo_link = row[7].strip() if len(row) > 7 else ""
-                status = row[9].strip().lower() if len(row) > 9 else ""
-                priority = row[10].strip().lower() if len(row) > 10 else ""
-
-                if not coordinator and not address and not trash_type and not details:
-                    skipped += 1
-                    continue
-
-                row_data = f"{coordinator}|{address}|{trash_type}|{details}|{url}|{status}|{photo_link}|{priority}"
-                row_hash = hashlib.md5(row_data.encode()).hexdigest()
-
-                if row_hash in last_row_hashes:
-                    final_url = last_url_results[row_hash]
-                else:
-                    if requests_count >= MAX_REQUESTS:
-                        skipped += 1
-                        continue
-                    try:
-                        r = requests.get(url, allow_redirects=True, timeout=3)
-                        final_url = r.url
-                        requests_count += 1
-                    except requests.exceptions.RequestException as e:
-                        print(f"[!] Ошибка при загрузке {url}: {e}")
-                        skipped += 1
-                        continue
-
-                    last_row_hashes[row_hash] = True
-                    last_url_results[row_hash] = final_url
-                    time.sleep(0.1)
-
-                match = re.search(r"m=([\d\.]+)[,%]([\d\.]+)", final_url)
-                if not match:
-                    match = re.search(r"/([\d\.]+),([\d\.]+)", final_url.split('?')[0])
-                if not match:
-                    skipped += 1
-                    continue
-
-                lon = float(match.group(1))
-                lat = float(match.group(2))
-
-                color = "green" if status == "true" else ("orange" if priority == "true" else "red")
-
-                info_html = f"👤 Координатор: {coordinator}<br>📍 Адрес: {address}<br>🧹 Мусор: {trash_type}<br>📦 Детали: {details}<br>🔗 <a href='{url}' target='_blank'>2ГИС</a>"
-                if photo_link:
-                    info_html += f"<br>📷 <a href='{photo_link}' target='_blank'>Фото</a>"
-
-                points.append({
-                    "lat": lat,
-                    "lng": lon,
-                    "color": color,
-                    "info": info_html
-                })
-                processed += 1
-
-            except Exception as e:
-                print("[!] Ошибка при обработке строки:", e)
-                skipped += 1
-                continue
-
-        print(f"[INFO] Карта загружена: всего строк={len(rows)}, точек={processed}, пропущено={skipped}, запросов={requests_count}")
-        return render_template_string(html_template, points=points)
-
+        return render_template_string(html_template, state=build_state(load_items()))
     except Exception as e:
         print("🔴 Ошибка в map_view:", e)
-        import traceback
         print(traceback.format_exc())
         return "Внутренняя ошибка сервера", 500
+
+
+@app.route("/points")
+def points_view():
+    """Определяет очередную порцию координат и возвращает все известные точки."""
+    try:
+        items = load_items()
+        resolve_pending(items)
+        return jsonify(build_state(items))
+    except Exception as e:
+        print("🔴 Ошибка в points_view:", e)
+        print(traceback.format_exc())
+        return jsonify({"error": "Внутренняя ошибка сервера"}), 500
 
 
 html_template = """
@@ -117,10 +151,14 @@ html_template = """
 <head>
     <title>Карта точек вывоза — Жасыл Ел</title>
     <meta charset="utf-8" />
-    <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyBQok61N3EKdXRtH1PJm3Ol-VznF8-PgNo"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+          integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+            integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
     <style>
         #map { height: 600px; width: 100%; }
         #controls { text-align:center; margin-top:10px; }
+        #loadStatus { text-align:center; min-height:1.2em; }
         button, label {
             font-size: 18px;
             padding: 10px 15px;
@@ -129,111 +167,147 @@ html_template = """
     </style>
     <script>
         let allMarkers = [];
-        let infoWindow = null;
         let priorityMode = false;
         let routeSelectMode = false;
         let priorityPoints = new Set();
         let routePoints = new Set();
         let routePolyline = null;
         let map;
+        let shownIds = new Set();
 
         function initMap() {
-            map = new google.maps.Map(document.getElementById('map'), {
-                zoom: 13,
-                center: {lat: 50.05, lng: 72.95}
+            map = L.map('map').setView([50.05, 72.95], 13);
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19,
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+            }).addTo(map);
+            showState({{ state | tojson }});
+        }
+
+        function showState(state) {
+            state.points.forEach(addMarker);
+
+            let text = "";
+            if(state.pending) {
+                text = "Определяем координаты, осталось адресов: " + state.pending;
+            } else if(state.failed) {
+                text = "Не удалось определить координаты, адресов: " + state.failed;
+            }
+            document.getElementById('loadStatus').textContent = text;
+
+            if(state.pending) {
+                setTimeout(loadMorePoints, 2000);
+            }
+        }
+
+        function loadMorePoints() {
+            fetch('/points')
+                .then(r => {
+                    if(!r.ok) throw new Error("HTTP " + r.status);
+                    return r.json();
+                })
+                .then(showState)
+                .catch(e => {
+                    console.error(e);
+                    document.getElementById('loadStatus').textContent =
+                        "Не удалось загрузить остальные точки. Обновите страницу.";
+                });
+        }
+
+        function addMarker(pt) {
+            if(shownIds.has(pt.id)) return;
+            shownIds.add(pt.id);
+
+            let marker = L.circleMarker([pt.lat, pt.lng]);
+            marker.baseColor = pt.color;
+            marker.priority = false;
+            marker.routeSelected = false;
+            marker.index = allMarkers.length;
+            refreshMarker(marker);
+
+            marker.on('click', function() {
+                if(priorityMode) {
+                    togglePriority(marker);
+                    return;
+                }
+                if(routeSelectMode) {
+                    toggleRouteSelection(marker);
+                    return;
+                }
+                L.popup().setLatLng(marker.getLatLng()).setContent(buildInfo(pt)).openOn(map);
             });
 
-            var points = {{ points | safe }};
-            infoWindow = new google.maps.InfoWindow();
+            allMarkers.push(marker);
+        }
 
-            for (let i = 0; i < points.length; i++) {
-                let pt = points[i];
-                let marker = new google.maps.Marker({
-                    position: {lat: pt.lat, lng: pt.lng},
-                    map: map,
-                    icon: {
-                        path: google.maps.SymbolPath.CIRCLE,
-                        scale: 8,
-                        fillColor: pt.color,
-                        fillOpacity: 1,
-                        strokeWeight: 1,
-                        strokeColor: "#000"
-                    }
-                });
+        // Данные из таблицы вставляем только как текст, чтобы HTML из ячеек не выполнялся.
+        function buildInfo(pt) {
+            let box = document.createElement('div');
+            function addLine(...parts) {
+                let line = document.createElement('div');
+                line.append(...parts);
+                box.append(line);
+            }
+            function link(href, text) {
+                let a = document.createElement('a');
+                a.href = href;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                a.textContent = text;
+                return a;
+            }
+            addLine("👤 Координатор: " + pt.coordinator);
+            addLine("📍 Адрес: " + pt.address);
+            addLine("🧹 Мусор: " + pt.trash);
+            addLine("📦 Мешков: " + pt.bags);
+            addLine("👥 Бойцов: " + pt.people);
+            addLine("🔗 ", link(pt.url, "2ГИС"));
+            if(pt.photo) {
+                let isLink = /^https?:\\/\\//i.test(pt.photo);
+                addLine("📷 ", isLink ? link(pt.photo, "Фото") : pt.photo);
+            }
+            return box;
+        }
 
-                marker.priority = false;
-                marker.routeSelected = false;
-                marker.index = i;
-                marker.infoContent = pt.info;
-
-                marker.addListener('click', function() {
-                    if(priorityMode) {
-                        togglePriority(marker);
-                        return;
-                    }
-                    if(routeSelectMode) {
-                        toggleRouteSelection(marker);
-                        return;
-                    }
-                    infoWindow.close();
-                    infoWindow.setContent(marker.infoContent);
-                    infoWindow.open(map, marker);
-                });
-
-                allMarkers.push(marker);
+        // Вид метки зависит только от её состояния: синяя в маршруте,
+        // крупная оранжевая при назначенном приоритете, иначе цвет из таблицы.
+        function refreshMarker(marker) {
+            let marked = marker.priority || marker.routeSelected;
+            marker.setStyle({
+                radius: marker.priority ? 10 : 8,
+                fillColor: marker.routeSelected ? 'blue' : (marker.priority ? 'orange' : marker.baseColor),
+                fillOpacity: 1,
+                weight: marked ? 2 : 1,
+                color: "#000"
+            });
+            let showGreen = document.getElementById('greenToggle').checked;
+            if(showGreen || marked || marker.baseColor !== 'green') {
+                marker.addTo(map);
+                // Вывезенные рисуем снизу, чтобы они не закрывали остальные метки
+                if(!marked && marker.baseColor === 'green') marker.bringToBack();
+            } else {
+                marker.remove();
             }
         }
 
         function togglePriority(marker) {
+            marker.priority = !marker.priority;
             if(marker.priority) {
-                marker.priority = false;
-                marker.setIcon({
-                    path: google.maps.SymbolPath.CIRCLE,
-                    scale: 8,
-                    fillColor: marker.routeSelected ? 'blue' : 'red',
-                    fillOpacity: 1,
-                    strokeWeight: 1,
-                    strokeColor: "#000"
-                });
-                priorityPoints.delete(marker.index);
-            } else {
-                marker.priority = true;
-                marker.setIcon({
-                    path: google.maps.SymbolPath.CIRCLE,
-                    scale: 10,
-                    fillColor: 'orange',
-                    fillOpacity: 1,
-                    strokeWeight: 2,
-                    strokeColor: "#000"
-                });
                 priorityPoints.add(marker.index);
+            } else {
+                priorityPoints.delete(marker.index);
             }
+            refreshMarker(marker);
         }
 
         function toggleRouteSelection(marker) {
+            marker.routeSelected = !marker.routeSelected;
             if(marker.routeSelected) {
-                marker.routeSelected = false;
-                marker.setIcon({
-                    path: google.maps.SymbolPath.CIRCLE,
-                    scale: 8,
-                    fillColor: marker.priority ? 'orange' : 'red',
-                    fillOpacity: 1,
-                    strokeWeight: 1,
-                    strokeColor: "#000"
-                });
-                routePoints.delete(marker.index);
-            } else {
-                marker.routeSelected = true;
-                marker.setIcon({
-                    path: google.maps.SymbolPath.CIRCLE,
-                    scale: 8,
-                    fillColor: 'blue',
-                    fillOpacity: 1,
-                    strokeWeight: 2,
-                    strokeColor: "#000"
-                });
                 routePoints.add(marker.index);
+            } else {
+                routePoints.delete(marker.index);
             }
+            refreshMarker(marker);
         }
 
         function togglePriorityMode() {
@@ -242,7 +316,7 @@ html_template = """
                 routeSelectMode = false;
                 document.getElementById('priorityBtn').style.backgroundColor = '#ffa500';
                 document.getElementById('routeSelectBtn').style.backgroundColor = '';
-                infoWindow.close();
+                map.closePopup();
             } else {
                 document.getElementById('priorityBtn').style.backgroundColor = '';
             }
@@ -254,7 +328,7 @@ html_template = """
                 priorityMode = false;
                 document.getElementById('routeSelectBtn').style.backgroundColor = '#00f';
                 document.getElementById('priorityBtn').style.backgroundColor = '';
-                infoWindow.close();
+                map.closePopup();
             } else {
                 document.getElementById('routeSelectBtn').style.backgroundColor = '';
             }
@@ -266,33 +340,30 @@ html_template = """
                 return;
             }
             if(routePolyline) {
-                routePolyline.setMap(null);
+                routePolyline.remove();
             }
 
             let pathCoords = [];
             routePoints.forEach(idx => {
                 let m = allMarkers[idx];
-                pathCoords.push(m.getPosition());
+                pathCoords.push(m.getLatLng());
             });
 
-            routePolyline = new google.maps.Polyline({
-                path: pathCoords,
-                geodesic: true,
-                strokeColor: '#0000FF',
-                strokeOpacity: 0.8,
-                strokeWeight: 4
-            });
-            routePolyline.setMap(map);
+            routePolyline = L.polyline(pathCoords, {
+                color: '#0000FF',
+                opacity: 0.8,
+                weight: 4
+            }).addTo(map);
         }
 
         function resetMap() {
-            infoWindow.close();
+            map.closePopup();
             priorityMode = false;
             routeSelectMode = false;
             document.getElementById('priorityBtn').style.backgroundColor = '';
             document.getElementById('routeSelectBtn').style.backgroundColor = '';
             if(routePolyline) {
-                routePolyline.setMap(null);
+                routePolyline.remove();
                 routePolyline = null;
             }
             priorityPoints.clear();
@@ -300,32 +371,19 @@ html_template = """
             allMarkers.forEach(marker => {
                 marker.priority = false;
                 marker.routeSelected = false;
-                marker.setIcon({
-                    path: google.maps.SymbolPath.CIRCLE,
-                    scale: 8,
-                    fillColor: 'red',
-                    fillOpacity: 1,
-                    strokeWeight: 1,
-                    strokeColor: "#000"
-                });
+                refreshMarker(marker);
             });
         }
 
         function toggleGreenMarkers() {
-            let checkbox = document.getElementById('greenToggle');
-            allMarkers.forEach(marker => {
-                if(marker.priority) return;
-                if(marker.routeSelected) return;
-                if(marker.getIcon().fillColor === "green" || marker.getIcon().fillColor === "#008000") {
-                    marker.setVisible(checkbox.checked);
-                }
-            });
+            allMarkers.forEach(refreshMarker);
         }
     </script>
 </head>
 <body onload="initMap()">
     <h2 style="text-align:center;">🗺️ Карта точек вывоза (Жасыл Ел)</h2>
     <div id="map"></div>
+    <div id="loadStatus"></div>
     <div id="controls">
         <label><input type="checkbox" id="greenToggle" checked onchange="toggleGreenMarkers()"> Показывать зелёные метки (вывезено)</label>
         <button id="priorityBtn" onclick="togglePriorityMode()">Назначить приоритет</button>
